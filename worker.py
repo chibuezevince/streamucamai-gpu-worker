@@ -37,12 +37,15 @@ async def serve_until_cancelled(pipeline):
         while stream.running:
             await asyncio.sleep(1)
     finally:
-        await stream.stop()
+        try:
+            await stream.stop()
+        except asyncio.CancelledError:
+            pass
         pipeline.release()
         logger.info("Stream server stopped and resources released")
 
 
-def handler(event):
+async def handler(event):
     payload = event.get("input", {})
     action = payload.get("action")
 
@@ -58,27 +61,29 @@ def handler(event):
 
     try:
         pipeline = FaceSwapPipeline(models_dir="./models")
-        pipeline.initialize()
+        await asyncio.to_thread(pipeline.initialize)
 
-        pipeline.set_face(download_image(face_url))
+        face_bytes = await asyncio.to_thread(download_image, face_url)
+        pipeline.set_face(face_bytes)
         logger.info("Face model loaded")
 
         if background_url:
-            pipeline.set_background(download_image(background_url))
+            background_bytes = await asyncio.to_thread(download_image, background_url)
+            pipeline.set_background(background_bytes)
             logger.info("Background loaded")
 
         worker_url = connection_url()
 
-        # The handler blocks while serving, so the job stays IN_PROGRESS and the
-        # worker stays alive for the whole session. The URL travels as a progress
-        # update because output only exists once the handler returns.
+        # The handler stays open while serving, so the job stays IN_PROGRESS and
+        # the worker stays alive for the whole session. The URL travels as a
+        # progress update because output only exists once the handler returns.
         runpod.serverless.progress_update(
             event,
             json.dumps({"status": "ready", "worker_url": worker_url, "session_id": session_id}),
         )
         logger.info(f"Announced stream endpoint {worker_url}")
 
-        asyncio.run(serve_until_cancelled(pipeline))
+        await serve_until_cancelled(pipeline)
 
         return {"status": "stopped", "session_id": session_id}
     except Exception as e:
