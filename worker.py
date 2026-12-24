@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -19,6 +20,18 @@ def download_image(url):
     response = requests.get(url, timeout=30)
     response.raise_for_status()
     return response.content
+
+
+def resolve_image(payload, url_key, b64_key):
+    encoded = payload.get(b64_key)
+    if encoded:
+        return base64.b64decode(encoded)
+
+    url = payload.get(url_key)
+    if not url:
+        return None
+
+    return download_image(url)
 
 
 def connection_url():
@@ -56,21 +69,27 @@ async def handler(event):
     background_url = payload.get("background_url")
     session_id = payload.get("session_id")
 
-    if not face_url:
+    if not face_url and not payload.get("face_model_b64"):
         return {"status": "error", "message": "face_model_url is required"}
 
     try:
         pipeline = FaceSwapPipeline(models_dir="./models")
         await asyncio.to_thread(pipeline.initialize)
 
-        face_bytes = await asyncio.to_thread(download_image, face_url)
+        face_bytes = await asyncio.to_thread(resolve_image, payload, "face_model_url", "face_model_b64")
+
+        if not face_bytes:
+            return {"status": "error", "message": "face model could not be loaded"}
+
         pipeline.set_face(face_bytes)
         logger.info("Face model loaded")
 
-        if background_url:
-            background_bytes = await asyncio.to_thread(download_image, background_url)
-            pipeline.set_background(background_bytes)
-            logger.info("Background loaded")
+        if background_url or payload.get("background_b64"):
+            background_bytes = await asyncio.to_thread(resolve_image, payload, "background_url", "background_b64")
+
+            if background_bytes:
+                pipeline.set_background(background_bytes)
+                logger.info("Background loaded")
 
         worker_url = connection_url()
 
