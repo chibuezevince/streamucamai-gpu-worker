@@ -1,0 +1,90 @@
+import asyncio
+import json
+import logging
+import os
+
+import requests
+import runpod
+
+from face_swap import FaceSwapPipeline
+from stream_handler import StreamHandler
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("gpu-worker")
+
+STREAM_PORT = 8765
+
+
+def download_image(url):
+    response = requests.get(url, timeout=30)
+    response.raise_for_status()
+    return response.content
+
+
+def connection_url():
+    """Public address Runpod exposes for the streamed TCP port."""
+    host = os.environ.get("RUNPOD_PUBLIC_IP", "127.0.0.1")
+    port = os.environ.get("RUNPOD_TCP_PORT_8765", str(STREAM_PORT))
+    return f"ws://{host}:{port}"
+
+
+async def serve_until_cancelled(pipeline):
+    stream = StreamHandler(pipeline, host="0.0.0.0", port=STREAM_PORT)
+    await stream.start()
+    logger.info(f"Stream server listening on 0.0.0.0:{STREAM_PORT}")
+
+    try:
+        while stream.running:
+            await asyncio.sleep(1)
+    finally:
+        await stream.stop()
+        pipeline.release()
+        logger.info("Stream server stopped and resources released")
+
+
+def handler(event):
+    payload = event.get("input", {})
+    action = payload.get("action")
+
+    if action != "boot":
+        return {"status": "error", "message": f"Unknown action: {action}"}
+
+    face_url = payload.get("face_model_url")
+    background_url = payload.get("background_url")
+    session_id = payload.get("session_id")
+
+    if not face_url:
+        return {"status": "error", "message": "face_model_url is required"}
+
+    try:
+        pipeline = FaceSwapPipeline(models_dir="./models")
+        pipeline.initialize()
+
+        pipeline.set_face(download_image(face_url))
+        logger.info("Face model loaded")
+
+        if background_url:
+            pipeline.set_background(download_image(background_url))
+            logger.info("Background loaded")
+
+        worker_url = connection_url()
+
+        # The handler blocks while serving, so the job stays IN_PROGRESS and the
+        # worker stays alive for the whole session. The URL travels as a progress
+        # update because output only exists once the handler returns.
+        runpod.serverless.progress_update(
+            event,
+            json.dumps({"status": "ready", "worker_url": worker_url, "session_id": session_id}),
+        )
+        logger.info(f"Announced stream endpoint {worker_url}")
+
+        asyncio.run(serve_until_cancelled(pipeline))
+
+        return {"status": "stopped", "session_id": session_id}
+    except Exception as e:
+        logger.error(f"Boot failed: {e}")
+        return {"status": "error", "message": str(e)}
+
+
+if __name__ == "__main__":
+    runpod.serverless.start({"handler": handler})

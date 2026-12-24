@@ -1,0 +1,8 @@
+runpod>=1.7.0
+insightface>=0.7.3
+onnxruntime-gpu==1.16.3
+opencv-python-headless>=4.8.0,<4.11
+numpy>=1.24.0,<2
+websockets>=12.0,<15
+Pillow>=10.0.0
+requests>=2.31.0
