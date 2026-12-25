@@ -1,3 +1,5 @@
+import time
+
 import cv2
 import numpy as np
 import insightface
@@ -57,23 +59,48 @@ class FaceSwapPipeline:
         self.background_image = None
 
     def process_frame(self, frame_bytes):
+        image, _ = self.process_frame_timed(frame_bytes)
+
+        return image
+
+    def process_frame_timed(self, frame_bytes):
         if not self.initialized:
             raise RuntimeError("Pipeline not initialized. Call initialize() first.")
 
         if self.source_face_embedding is None:
             raise RuntimeError("No face model set. Call set_face() first.")
 
+        started_at = time.monotonic()
+
         image_array = np.frombuffer(frame_bytes, dtype=np.uint8)
         frame = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
+        decoded_at = time.monotonic()
 
         if frame is None:
-            return frame_bytes
+            finished_at = time.monotonic()
+
+            return frame_bytes, {
+                "decode_ms": round((decoded_at - started_at) * 1000, 1),
+                "detect_ms": 0.0,
+                "swap_ms": 0.0,
+                "encode_ms": 0.0,
+                "total_ms": round((finished_at - started_at) * 1000, 1),
+            }
 
         faces = self.face_analyzer.get(frame)
+        detected_at = time.monotonic()
 
         if len(faces) == 0:
             _, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
-            return encoded.tobytes()
+            finished_at = time.monotonic()
+
+            return encoded.tobytes(), {
+                "decode_ms": round((decoded_at - started_at) * 1000, 1),
+                "detect_ms": round((detected_at - decoded_at) * 1000, 1),
+                "swap_ms": 0.0,
+                "encode_ms": round((finished_at - detected_at) * 1000, 1),
+                "total_ms": round((finished_at - started_at) * 1000, 1),
+            }
 
         result = frame.copy()
 
@@ -83,8 +110,18 @@ class FaceSwapPipeline:
         for face in faces:
             result = self.swapper.get(result, face, self.source_face_embedding, paste_back=True)
 
+        swapped_at = time.monotonic()
+
         _, encoded = cv2.imencode(".jpg", result, [cv2.IMWRITE_JPEG_QUALITY, 85])
-        return encoded.tobytes()
+        finished_at = time.monotonic()
+
+        return encoded.tobytes(), {
+            "decode_ms": round((decoded_at - started_at) * 1000, 1),
+            "detect_ms": round((detected_at - decoded_at) * 1000, 1),
+            "swap_ms": round((swapped_at - detected_at) * 1000, 1),
+            "encode_ms": round((finished_at - swapped_at) * 1000, 1),
+            "total_ms": round((finished_at - started_at) * 1000, 1),
+        }
 
     def _composite_background(self, frame, faces):
         height, width = frame.shape[:2]

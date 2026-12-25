@@ -1,12 +1,58 @@
 import json
 import asyncio
 import logging
+import struct
 import time
 import requests
 import websockets
 from face_swap import FaceSwapPipeline
 
 logger = logging.getLogger("stream-handler")
+
+FRAME_ID_BYTES = 4
+
+
+def unpack_frame(data):
+    if len(data) < FRAME_ID_BYTES:
+        return None, data
+
+    frame_id = struct.unpack(">I", data[:FRAME_ID_BYTES])[0]
+
+    return frame_id, data[FRAME_ID_BYTES:]
+
+
+def pack_frame(frame_id, payload=b""):
+    return struct.pack(">I", frame_id) + payload
+
+
+class LatestFrameMailbox:
+    def __init__(self, websocket):
+        self._websocket = websocket
+        self._item = None
+        self._event = asyncio.Event()
+
+    async def put_latest(self, item):
+        replaced_id = self._item[0] if self._item is not None else None
+        self._item = item
+        self._event.set()
+
+        if replaced_id is not None:
+            try:
+                await self._websocket.send(pack_frame(replaced_id))
+            except Exception:
+                logger.warning("Could not acknowledge a dropped frame")
+
+    async def get(self):
+        while True:
+            await self._event.wait()
+
+            if self._item is not None:
+                item = self._item
+                self._item = None
+                self._event.clear()
+                return item
+
+            self._event.clear()
 
 
 class StreamHandler:
@@ -76,13 +122,21 @@ class StreamHandler:
         self.saw_client = True
         logger.info(f"Client connected. Active connections: {len(self.active_connections)}")
 
+        mailbox = LatestFrameMailbox(websocket)
+        processor = asyncio.create_task(self._process_frames(websocket, mailbox))
+
         try:
             async for message in websocket:
                 if not self.running:
                     break
 
                 if isinstance(message, bytes):
-                    await self._handle_frame(websocket, message)
+                    frame_id, payload = unpack_frame(message)
+
+                    if frame_id is None:
+                        continue
+
+                    await mailbox.put_latest((frame_id, payload, time.monotonic()))
                 elif isinstance(message, str):
                     await self._handle_command(websocket, message)
         except websockets.exceptions.ConnectionClosed:
@@ -90,6 +144,13 @@ class StreamHandler:
         except Exception as e:
             logger.error(f"Connection error: {e}")
         finally:
+            processor.cancel()
+
+            try:
+                await processor
+            except (asyncio.CancelledError, Exception):
+                pass
+
             self.active_connections.discard(websocket)
 
             if not self.active_connections:
@@ -97,17 +158,22 @@ class StreamHandler:
 
             logger.info(f"Connection cleaned up. Active connections: {len(self.active_connections)}")
 
-    async def _handle_frame(self, websocket, frame_bytes):
-        try:
-            swapped_frame = await asyncio.to_thread(self.pipeline.process_frame, frame_bytes)
-            await websocket.send(swapped_frame)
-        except Exception as e:
-            logger.error(f"Frame processing error: {e}")
+    async def _process_frames(self, websocket, mailbox):
+        while True:
+            frame_id, payload, enqueued_at = await mailbox.get()
+            queue_wait_ms = round((time.monotonic() - enqueued_at) * 1000)
 
             try:
-                await websocket.send(frame_bytes)
-            except Exception:
-                logger.error("Could not return the original frame to the client")
+                image, timings = await asyncio.to_thread(self.pipeline.process_frame_timed, payload)
+                await websocket.send(pack_frame(frame_id, image))
+                logger.debug(f"frame={frame_id} queue={queue_wait_ms}ms {timings}")
+            except Exception as e:
+                logger.error(f"Frame processing error: {e}")
+
+                try:
+                    await websocket.send(pack_frame(frame_id, payload))
+                except Exception:
+                    logger.error("Could not return the original frame to the client")
 
     async def _handle_command(self, websocket, message):
         try:
