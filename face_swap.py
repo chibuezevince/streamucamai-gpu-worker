@@ -478,6 +478,9 @@ class FaceSwapPipeline:
         faces = []
 
         for index in range(len(bboxes)):
+            if kpss[index] is None:
+                continue
+
             face = Face(bbox=bboxes[index, 0:4], kps=kpss[index], det_score=float(bboxes[index, 4]))
             faces.append(face)
 
@@ -565,8 +568,16 @@ class FaceSwapPipeline:
         if self.background_image is not None:
             result = self._composite_background(frame, faces)
 
+        swapped_faces = 0
+
         for face in faces:
-            result = self.swapper.get(result, face, self.source_face_embedding, paste_back=True)
+            # A single unswappable face must never take the stream down. Keep
+            # the frame as it is for that face and carry on serving.
+            try:
+                result = self.swapper.get(result, face, self.source_face_embedding, paste_back=True)
+                swapped_faces += 1
+            except Exception:
+                logger.exception("Face swap failed for one face; continuing with the original frame")
 
         swapped_at = time.monotonic()
 
@@ -579,7 +590,7 @@ class FaceSwapPipeline:
             "swap_ms": round((swapped_at - detected_at) * 1000, 1),
             "encode_ms": round((finished_at - swapped_at) * 1000, 1),
             "total_ms": round((finished_at - started_at) * 1000, 1),
-            "faces": len(faces),
+            "faces": swapped_faces,
         }
 
     def _composite_background(self, frame, faces):
