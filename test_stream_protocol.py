@@ -14,10 +14,29 @@ class FaceSwapPipeline:
 fake_face_swap.FaceSwapPipeline = FaceSwapPipeline
 sys.modules["face_swap"] = fake_face_swap
 
+# Stubbed so the protocol and billing-protection tests run on any plain Python,
+# not only inside the worker image.
+fake_requests = types.ModuleType("requests")
+sys.modules["requests"] = fake_requests
+
+fake_websockets = types.ModuleType("websockets")
+fake_websockets_exceptions = types.ModuleType("websockets.exceptions")
+
+
+class ConnectionClosed(Exception):
+    pass
+
+
+fake_websockets_exceptions.ConnectionClosed = ConnectionClosed
+fake_websockets.exceptions = fake_websockets_exceptions
+fake_websockets.serve = None
+sys.modules["websockets"] = fake_websockets
+sys.modules["websockets.exceptions"] = fake_websockets_exceptions
+
 sys.path.insert(0, ".")
 
 import stream_handler
-from stream_handler import LatestFrameMailbox, StageStats, pack_frame, pack_timed_frame, unpack_frame
+from stream_handler import LatestFrameMailbox, StageStats, idle_shutdown_reason, pack_frame, pack_timed_frame, unpack_frame
 
 
 class FakeSocket:
@@ -137,16 +156,62 @@ def test_stage_stats_summarize_percentiles():
     assert stats.samples == [], "summary resets the window"
 
 
+def test_worker_shuts_down_when_a_connected_client_stops_sending_frames():
+    # This is the billing leak: the app kept the socket open but stopped
+    # sending, so the worker stayed alive and kept charging.
+    reason = idle_shutdown_reason(
+        now=1000.0, started_at=100.0, saw_client=True, last_client_left_at=None,
+        last_frame_at=800.0, has_connections=True,
+        startup_grace=120, idle_timeout=60, frame_idle_timeout=90,
+    )
+
+    assert reason == "connected client stopped sending frames"
+
+
+def test_worker_keeps_serving_while_frames_are_flowing():
+    reason = idle_shutdown_reason(
+        now=1000.0, started_at=100.0, saw_client=True, last_client_left_at=None,
+        last_frame_at=995.0, has_connections=True,
+        startup_grace=120, idle_timeout=60, frame_idle_timeout=90,
+    )
+
+    assert reason is None
+
+
+def test_worker_shuts_down_after_the_last_client_leaves():
+    reason = idle_shutdown_reason(
+        now=1000.0, started_at=100.0, saw_client=True, last_client_left_at=900.0,
+        last_frame_at=890.0, has_connections=False,
+        startup_grace=120, idle_timeout=60, frame_idle_timeout=90,
+    )
+
+    assert reason == "all clients disconnected"
+
+
+def test_worker_shuts_down_when_nobody_ever_connects():
+    reason = idle_shutdown_reason(
+        now=1000.0, started_at=100.0, saw_client=False, last_client_left_at=None,
+        last_frame_at=None, has_connections=False,
+        startup_grace=120, idle_timeout=60, frame_idle_timeout=90,
+    )
+
+    assert reason == "no client connected within the grace period"
+
+
 async def main():
     test_pack_unpack_roundtrip()
     test_unpack_rejects_short_frames()
     test_timed_frame_roundtrip()
     test_stage_stats_summarize_percentiles()
+    test_worker_shuts_down_when_a_connected_client_stops_sending_frames()
+    test_worker_keeps_serving_while_frames_are_flowing()
+    test_worker_shuts_down_after_the_last_client_leaves()
+    test_worker_shuts_down_when_nobody_ever_connects()
     await test_mailbox_keeps_only_the_newest_frame()
     await test_mailbox_never_accumulates()
     await test_mailbox_delivers_every_frame_when_consumed_promptly()
 
-    print("7/7 protocol tests passed")
+    print("11/11 protocol tests passed")
 
 
 asyncio.run(main())

@@ -44,10 +44,29 @@ def connection_url():
     return f"ws://{host}:{port}"
 
 
+def env_seconds(name, default):
+    try:
+        value = int(os.environ.get(name, default))
+        return value if value > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
 async def serve_until_cancelled(pipeline):
-    stream = StreamHandler(pipeline, host="0.0.0.0", port=STREAM_PORT)
+    stream = StreamHandler(
+        pipeline,
+        host="0.0.0.0",
+        port=STREAM_PORT,
+        startup_grace=env_seconds("STREAMUCAMAI_STARTUP_GRACE_S", 120),
+        idle_timeout=env_seconds("STREAMUCAMAI_IDLE_TIMEOUT_S", 60),
+        frame_idle_timeout=env_seconds("STREAMUCAMAI_FRAME_IDLE_TIMEOUT_S", 90),
+    )
     await stream.start()
-    logger.info(f"Stream server listening on 0.0.0.0:{STREAM_PORT}")
+    logger.info(
+        f"Stream server listening on 0.0.0.0:{STREAM_PORT} "
+        f"(startup_grace={stream.startup_grace}s idle_timeout={stream.idle_timeout}s "
+        f"frame_idle_timeout={stream.frame_idle_timeout}s)"
+    )
 
     try:
         while stream.running:

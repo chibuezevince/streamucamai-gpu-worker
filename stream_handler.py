@@ -89,18 +89,42 @@ class LatestFrameMailbox:
             self._event.clear()
 
 
+def idle_shutdown_reason(now, started_at, saw_client, last_client_left_at, last_frame_at, has_connections, startup_grace, idle_timeout, frame_idle_timeout):
+    """Decide why this worker should stop serving, or None to keep going.
+
+    Kept as a pure function so the billing protection can be tested directly
+    instead of by waiting on wall-clock sleeps.
+    """
+    if has_connections:
+        if last_frame_at is not None and now - last_frame_at > frame_idle_timeout:
+            return "connected client stopped sending frames"
+        return None
+
+    if not saw_client:
+        if started_at is not None and now - started_at > startup_grace:
+            return "no client connected within the grace period"
+        return None
+
+    if last_client_left_at is not None and now - last_client_left_at > idle_timeout:
+        return "all clients disconnected"
+
+    return None
+
+
 class StreamHandler:
-    def __init__(self, pipeline: FaceSwapPipeline, host="0.0.0.0", port=8765, startup_grace=120, idle_timeout=60):
+    def __init__(self, pipeline: FaceSwapPipeline, host="0.0.0.0", port=8765, startup_grace=120, idle_timeout=60, frame_idle_timeout=90):
         self.pipeline = pipeline
         self.host = host
         self.port = port
         self.startup_grace = startup_grace
         self.idle_timeout = idle_timeout
+        self.frame_idle_timeout = frame_idle_timeout
         self.server = None
         self.active_connections = set()
         self.running = False
         self.started_at = None
         self.last_client_left_at = None
+        self.last_frame_at = None
         self.saw_client = False
         self._watcher = None
 
@@ -122,17 +146,20 @@ class StreamHandler:
         while self.running:
             await asyncio.sleep(5)
 
-            if self.active_connections:
-                continue
+            reason = idle_shutdown_reason(
+                time.monotonic(),
+                self.started_at,
+                self.saw_client,
+                self.last_client_left_at,
+                self.last_frame_at,
+                bool(self.active_connections),
+                self.startup_grace,
+                self.idle_timeout,
+                self.frame_idle_timeout,
+            )
 
-            if not self.saw_client:
-                if time.monotonic() - self.started_at > self.startup_grace:
-                    logger.info("No client connected within the grace period; shutting down")
-                    self.running = False
-                continue
-
-            if self.last_client_left_at and time.monotonic() - self.last_client_left_at > self.idle_timeout:
-                logger.info("All clients disconnected; shutting down")
+            if reason:
+                logger.info(f"{reason}; shutting down to stop billing")
                 self.running = False
 
     async def stop(self):
@@ -154,6 +181,7 @@ class StreamHandler:
     async def _handle_connection(self, websocket):
         self.active_connections.add(websocket)
         self.saw_client = True
+        self.last_frame_at = time.monotonic()
         logger.info(f"Client connected. Active connections: {len(self.active_connections)}")
 
         mailbox = LatestFrameMailbox(websocket)
@@ -170,6 +198,7 @@ class StreamHandler:
                     if frame_id is None:
                         continue
 
+                    self.last_frame_at = time.monotonic()
                     await mailbox.put_latest((frame_id, payload, time.monotonic()))
                 elif isinstance(message, str):
                     await self._handle_command(websocket, message)
