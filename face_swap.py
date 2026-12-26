@@ -486,6 +486,54 @@ class FaceSwapPipeline:
 
         return faces
 
+    def _swap_face_in_region(self, image, target_face, source_face):
+        """Swap inside a small crop around the face instead of the whole frame.
+
+        insightface's INSwapper.get() warps the 128x128 result, the mask and the
+        difference map back into the FULL frame, then erodes, dilates and
+        Gaussian blurs at full frame resolution. At 1280x720 that is tens of
+        milliseconds of CPU work per frame, which is why swap_ms measured 66ms
+        for a model that is a 128x128 network on a 4090.
+
+        Running the same insightface call on a padded crop produces the same
+        pixels around the face, at a fraction of the cost, and the crop is
+        pasted back where it came from.
+        """
+        try:
+            height, width = image.shape[:2]
+            bbox = np.asarray(target_face.bbox, dtype=np.int32)
+            face_width = max(1, int(bbox[2] - bbox[0]))
+            face_height = max(1, int(bbox[3] - bbox[1]))
+            pad_x = int(face_width * 0.6) + 8
+            pad_y = int(face_height * 0.6) + 8
+
+            x1 = max(0, int(bbox[0]) - pad_x)
+            y1 = max(0, int(bbox[1]) - pad_y)
+            x2 = min(width, int(bbox[2]) + pad_x)
+            y2 = min(height, int(bbox[3]) + pad_y)
+
+            if x2 - x1 < 32 or y2 - y1 < 32:
+                return self.swapper.get(image, target_face, source_face, paste_back=True)
+
+            region = image[y1:y2, x1:x2]
+
+            local_bbox = np.array(
+                [bbox[0] - x1, bbox[1] - y1, bbox[2] - x1, bbox[3] - y1],
+                dtype=np.float32,
+            )
+            offset = np.array([x1, y1], dtype=np.float32)
+            local_kps = np.asarray(target_face.kps, dtype=np.float32) - offset
+
+            local_face = Face(bbox=local_bbox, kps=local_kps, det_score=float(getattr(target_face, "det_score", 1.0)))
+            swapped_region = self.swapper.get(region, local_face, source_face, paste_back=True)
+
+            result = image.copy()
+            result[y1:y2, x1:x2] = swapped_region
+            return result
+        except Exception:
+            logger.exception("Region swap failed; falling back to a full frame swap")
+            return self.swapper.get(image, target_face, source_face, paste_back=True)
+
     def set_face(self, face_image_bytes):
         image_array = np.frombuffer(face_image_bytes, dtype=np.uint8)
         image = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
@@ -574,7 +622,7 @@ class FaceSwapPipeline:
             # A single unswappable face must never take the stream down. Keep
             # the frame as it is for that face and carry on serving.
             try:
-                result = self.swapper.get(result, face, self.source_face_embedding, paste_back=True)
+                result = self._swap_face_in_region(result, face, self.source_face_embedding)
                 swapped_faces += 1
             except Exception:
                 logger.exception("Face swap failed for one face; continuing with the original frame")
