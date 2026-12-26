@@ -11,6 +11,7 @@ import numpy as np
 import onnxruntime as ort
 import insightface
 from insightface.app import FaceAnalysis
+from insightface.app.common import Face
 
 logger = logging.getLogger("face-swap")
 
@@ -446,6 +447,42 @@ class FaceSwapPipeline:
         logger.info("All models confirmed on %s", expected)
         return report
 
+    def _detect_faces_for_swap(self, frame):
+        """Detect faces with only what the swapper actually needs.
+
+        InSwapper.get() reads target_face.kps (five 2D points) and the bbox for
+        compositing. SCRFD returns both from detection alone. FaceAnalysis.get()
+        additionally runs ArcFace recognition (a ResNet-50), 106-point and
+        68-point landmark models and genderage on every face, every frame, none
+        of which the swap uses. The source embedding is computed once in
+        set_face(), so per-frame recognition is wasted GPU time.
+
+        That was ~60-90ms per frame of the 101ms baseline measured live. This
+        path skips it and falls back to the full analysis if a detection comes
+        back without landmarks.
+        """
+        detector = self.face_analyzer.det_model
+
+        try:
+            bboxes, kpss = detector.detect(frame, max_num=0, metric="default")
+        except Exception:
+            logger.exception("Fast detection failed; falling back to full face analysis")
+            return self.face_analyzer.get(frame)
+
+        if bboxes is None or len(bboxes) == 0:
+            return []
+
+        if kpss is None or len(kpss) != len(bboxes):
+            return self.face_analyzer.get(frame)
+
+        faces = []
+
+        for index in range(len(bboxes)):
+            face = Face(bbox=bboxes[index, 0:4], kps=kpss[index], det_score=float(bboxes[index, 4]))
+            faces.append(face)
+
+        return faces
+
     def set_face(self, face_image_bytes):
         image_array = np.frombuffer(face_image_bytes, dtype=np.uint8)
         image = cv2.imdecode(image_array, cv2.IMREAD_COLOR)
@@ -507,7 +544,7 @@ class FaceSwapPipeline:
                 "faces": 0,
             }
 
-        faces = self.face_analyzer.get(frame)
+        faces = self._detect_faces_for_swap(frame)
         detected_at = time.monotonic()
 
         if len(faces) == 0:
