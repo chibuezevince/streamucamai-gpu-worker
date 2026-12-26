@@ -38,6 +38,28 @@ def cuda_provider_config():
     return (CUDA_PROVIDER, {"device_id": int(os.environ.get("STREAMUCAMAI_CUDA_DEVICE_ID", "0"))})
 
 
+def preload_cuda_runtime():
+    """Load the CUDA and cuDNN shared libraries that pip installed under
+    site-packages/nvidia/*/lib.
+
+    onnxruntime-gpu[cuda,cudnn] ships those libraries as ordinary pip packages,
+    so they are NOT on the system loader path. ONNX Runtime 1.21+ needs this
+    explicit preload or the CUDA provider fails to initialise and every session
+    silently falls back to CPU. insightface only does this itself when you let
+    it choose the providers, and this pipeline passes providers explicitly.
+    """
+    preload = getattr(ort, "preload_dlls", None)
+
+    if not callable(preload):
+        return {"preloaded": False, "reason": "onnxruntime.preload_dlls is unavailable in this build"}
+
+    try:
+        preload()
+        return {"preloaded": True}
+    except Exception as error:
+        return {"preloaded": False, "reason": str(error)}
+
+
 def cuda_identity():
     """Report the CUDA driver and devices. Purely informational: ONNX Runtime
     itself is the authority on whether CUDA works, so this never raises and
@@ -158,6 +180,45 @@ def profile_node_providers(model_path, providers, label):
     return providers_per_node
 
 
+def assert_cuda_session_available(model_path, label):
+    """Create a session with the CUDA provider and confirm it really took effect.
+
+    When the CUDA shared libraries cannot be loaded, ONNX Runtime does not
+    raise: it logs a warning and quietly builds a CPU-only session. Checking
+    get_providers() here turns that silent fallback into an immediate, explicit
+    error, and the ONNX Runtime warning naming the missing library is printed
+    to the worker log at the same time.
+    """
+    if CUDA_PROVIDER not in ort.get_available_providers():
+        raise GpuUnavailableError(
+            f"ONNX Runtime {ort.__version__} was built without {CUDA_PROVIDER}; "
+            f"available providers: {ort.get_available_providers()}"
+        )
+
+    try:
+        session = ort.InferenceSession(model_path, providers=[cuda_provider_config(), CPU_PROVIDER])
+    except Exception as error:
+        raise GpuUnavailableError(
+            f"ONNX Runtime could not open {label} with {CUDA_PROVIDER}: {error}. "
+            f"Library preload: {preload_cuda_runtime()}. "
+            f"Loader path: {os.environ.get('LD_LIBRARY_PATH', '<unset>')}"
+        ) from error
+
+    active = session_providers(session)
+
+    if CUDA_PROVIDER not in active:
+        raise GpuUnavailableError(
+            f"ONNX Runtime opened {label} but {CUDA_PROVIDER} did not initialise, so it is using {active}. "
+            f"This means the CUDA/cuDNN shared libraries could not be loaded. "
+            f"Library preload: {preload_cuda_runtime()}. "
+            f"Loader path: {os.environ.get('LD_LIBRARY_PATH', '<unset>')}. "
+            f"Check the preceding ONNX Runtime log lines for the missing library name."
+        )
+
+    logger.info("%s session created with providers %s", label, active)
+    return session
+
+
 def verify_model_on_cuda(model_path, label):
     """Prove that this model really executes on CUDA by running it once and
     reading which provider executed each node.
@@ -183,7 +244,11 @@ def verify_model_on_cuda(model_path, label):
 
     if cuda_nodes == 0:
         raise GpuUnavailableError(
-            f"{label} ran no nodes on {CUDA_PROVIDER}; provider node counts: {counts}"
+            f"{label} ran no nodes on {CUDA_PROVIDER}; provider node counts: {counts}. "
+            f"ONNX Runtime {ort.__version__} offers {ort.get_available_providers()} but could not use CUDA, "
+            f"which usually means the CUDA/cuDNN shared libraries were not loadable. "
+            f"Library preload: {preload_cuda_runtime()}. "
+            f"Loader path: {os.environ.get('LD_LIBRARY_PATH', '<unset>')}"
         )
 
     logger.info(
@@ -209,6 +274,9 @@ class FaceSwapPipeline:
         self.verification_results = None
 
     def initialize(self):
+        self.runtime_preload = preload_cuda_runtime()
+        logger.info("CUDA library preload: %s", self.runtime_preload)
+
         logger.info(
             "Runtime: onnxruntime=%s available_providers=%s cuda=%s requested_device=%s det_size=%s",
             ort.__version__, ort.get_available_providers(), cuda_identity(), self.device, self.det_size,
@@ -228,6 +296,11 @@ class FaceSwapPipeline:
 
     def _initialize_cuda(self):
         providers = self._providers()
+
+        # Fail fast with ONNX Runtime's own reason if the CUDA provider cannot
+        # initialise, instead of discovering it later as a CPU node count.
+        detector = self._detector_model_path()
+        assert_cuda_session_available(detector, "face detector")
 
         try:
             with warnings.catch_warnings():
@@ -298,6 +371,39 @@ class FaceSwapPipeline:
 
     def _swapper_model_path(self):
         return os.path.join(self.models_dir, "inswapper_128.onnx")
+
+    def _detector_model_path(self):
+        detector = getattr(self.face_analyzer, "det_model", None) if self.face_analyzer is not None else None
+        model_file = getattr(detector, "model_file", None)
+
+        if model_file:
+            return model_file
+
+        # insightface stores buffalo_l under <root>/models/buffalo_l and, in
+        # newer layouts, in a detection/ subdirectory inside it.
+        candidates = [
+            os.path.join(self.models_dir, "models", "buffalo_l", "detection"),
+            os.path.join(self.models_dir, "models", "buffalo_l"),
+            os.path.join(self.models_dir, "buffalo_l", "detection"),
+            os.path.join(self.models_dir, "buffalo_l"),
+            os.path.expanduser("~/.insightface/models/buffalo_l/detection"),
+            os.path.expanduser("~/.insightface/models/buffalo_l"),
+        ]
+
+        for directory in candidates:
+            if not os.path.isdir(directory):
+                continue
+
+            for name in sorted(os.listdir(directory)):
+                path = os.path.join(directory, name)
+
+                if name.endswith(".onnx") and "det" in name and os.path.isfile(path):
+                    return path
+
+        raise GpuUnavailableError(
+            f"Could not locate the buffalo_l face detector model file under {self.models_dir}; "
+            f"looked in: {candidates}"
+        )
 
     def _build_report(self):
         expected = CUDA_PROVIDER if self.device == "cuda" else CPU_PROVIDER

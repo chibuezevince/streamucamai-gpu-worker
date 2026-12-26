@@ -37,16 +37,30 @@ RUN wget -q -O /app/models/inswapper_128.onnx \
     || echo "Warning: could not download inswapper_128 model at build time"
 
 RUN python -c "\
+import glob, os; \
 import onnxruntime as ort; \
 ort.preload_dlls(); \
 assert 'CUDAExecutionProvider' in ort.get_available_providers(), ort.get_available_providers(); \
+paths = sorted(glob.glob('/usr/local/lib/python3.11/dist-packages/nvidia/*/lib')); \
+print('nvidia lib dirs:', paths); \
+assert paths, 'pip installed no nvidia libraries'; \
+files = [f for p in paths for f in os.listdir(p)]; \
+required = ['libcudart.so.12', 'libcublasLt.so.12', 'libcudnn.so.9']; \
+missing = [r for r in required if not any(f.startswith(r) for f in files)]; \
+print('missing libraries:', missing); \
+assert not missing, missing; \
+open('/etc/ld.so.conf.d/nvidia-pip.conf', 'w').write('\n'.join(paths) + '\n'); \
 s = ort.InferenceSession('/app/models/inswapper_128.onnx', providers=['CPUExecutionProvider']); \
-print('onnxruntime', ort.__version__, 'providers', ort.get_available_providers(), 'swapper', s.get_inputs()[0].shape)"
+print('onnxruntime', ort.__version__, 'providers', ort.get_available_providers(), 'swapper', s.get_inputs()[0].shape)" \
+    && ldconfig \
+    && ldconfig -p | grep -E "libcudart\.so\.12|libcublasLt\.so\.12|libcudnn\.so\.9"
 
 COPY face_swap.py .
 COPY stream_handler.py .
 COPY worker.py .
+COPY entrypoint.sh .
+RUN chmod +x /app/entrypoint.sh
 
 EXPOSE 8765
 
-CMD ["python", "worker.py"]
+CMD ["/app/entrypoint.sh"]
