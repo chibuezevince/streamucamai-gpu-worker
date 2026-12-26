@@ -7,13 +7,16 @@ import os
 import requests
 import runpod
 
-from face_swap import FaceSwapPipeline
+from face_swap import FaceSwapPipeline, GpuUnavailableError, requested_device
 from stream_handler import StreamHandler
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("gpu-worker")
 
 STREAM_PORT = 8765
+SERVICE_LOG_LEVEL = os.environ.get("STREAMUCAMAI_LOG_LEVEL", "INFO").upper()
+logging.getLogger("stream-handler").setLevel(SERVICE_LOG_LEVEL)
+logging.getLogger("face-swap").setLevel(SERVICE_LOG_LEVEL)
 
 
 def download_image(url):
@@ -74,7 +77,13 @@ async def handler(event):
 
     try:
         pipeline = FaceSwapPipeline(models_dir="./models")
-        await asyncio.to_thread(pipeline.initialize)
+        try:
+            execution_report = await asyncio.to_thread(pipeline.initialize)
+        except GpuUnavailableError as e:
+            logger.error(f"Refusing to serve without the requested {requested_device().upper()} device: {e}")
+            return {"status": "error", "message": f"GPU unavailable: {e}"}
+
+        logger.info(f"Pipeline ready: {json.dumps(execution_report)}")
 
         face_bytes = await asyncio.to_thread(resolve_image, payload, "face_model_url", "face_model_b64")
 

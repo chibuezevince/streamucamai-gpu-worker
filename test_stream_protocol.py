@@ -1,3 +1,4 @@
+import json
 import asyncio
 import struct
 import sys
@@ -16,7 +17,7 @@ sys.modules["face_swap"] = fake_face_swap
 sys.path.insert(0, ".")
 
 import stream_handler
-from stream_handler import LatestFrameMailbox, pack_frame, unpack_frame
+from stream_handler import LatestFrameMailbox, StageStats, pack_frame, pack_timed_frame, unpack_frame
 
 
 class FakeSocket:
@@ -102,14 +103,50 @@ async def test_mailbox_delivers_every_frame_when_consumed_promptly():
     assert len(socket.sent) == 0, "nothing should have been dropped"
 
 
+def test_timed_frame_roundtrip():
+    timings = {"decode_ms": 1.2, "detect_ms": 8.4, "swap_ms": 14.1, "encode_ms": 2.0, "total_ms": 25.7, "faces": 1}
+    image = b"\xff\xd8\xff\xe0jpeg-image"
+
+    packed = pack_timed_frame(77, image, timings)
+    frame_id, payload = unpack_frame(packed)
+
+    assert frame_id == 77
+    header_length = struct.unpack(">I", payload[:4])[0]
+    decoded = json.loads(payload[4:4 + header_length].decode("utf-8"))
+    body = payload[4 + header_length:]
+
+    assert decoded == timings
+    assert body == image
+
+
+def test_stage_stats_summarize_percentiles():
+    stats = StageStats()
+
+    for index in range(1, 21):
+        stats.add(
+            {"decode_ms": 1.0, "detect_ms": float(index), "swap_ms": 10.0, "encode_ms": 2.0, "total_ms": float(index + 13)},
+            float(index * 2),
+        )
+
+    summary = stats.summary()
+
+    assert summary["frames"] == 20
+    assert summary["detect_ms"]["median_ms"] == 11.0
+    assert summary["detect_ms"]["p95_ms"] == 19.0
+    assert summary["queue_ms"]["median_ms"] == 22.0
+    assert stats.samples == [], "summary resets the window"
+
+
 async def main():
     test_pack_unpack_roundtrip()
     test_unpack_rejects_short_frames()
+    test_timed_frame_roundtrip()
+    test_stage_stats_summarize_percentiles()
     await test_mailbox_keeps_only_the_newest_frame()
     await test_mailbox_never_accumulates()
     await test_mailbox_delivers_every_frame_when_consumed_promptly()
 
-    print("5/5 protocol tests passed")
+    print("7/7 protocol tests passed")
 
 
 asyncio.run(main())

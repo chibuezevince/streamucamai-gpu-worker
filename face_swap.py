@@ -1,31 +1,287 @@
+import ctypes
+import json
+import logging
+import os
+import tempfile
 import time
+import warnings
 
 import cv2
 import numpy as np
+import onnxruntime as ort
 import insightface
 from insightface.app import FaceAnalysis
 
+logger = logging.getLogger("face-swap")
+
+CUDA_PROVIDER = "CUDAExecutionProvider"
+CPU_PROVIDER = "CPUExecutionProvider"
+DEVICE_ENV = "STREAMUCAMAI_DEVICE"
+VERIFY_ENV = "STREAMUCAMAI_VERIFY_DEVICE"
+DEFAULT_DET_SIZE = (640, 640)
+
+
+class GpuUnavailableError(RuntimeError):
+    pass
+
+
+def requested_device():
+    device = os.environ.get(DEVICE_ENV, "cuda").strip().lower()
+    return device if device in ("cuda", "cpu") else "cuda"
+
+
+def verification_enabled():
+    return os.environ.get(VERIFY_ENV, "1").strip().lower() not in ("0", "false", "no")
+
+
+def cuda_provider_config():
+    return (CUDA_PROVIDER, {"device_id": int(os.environ.get("STREAMUCAMAI_CUDA_DEVICE_ID", "0"))})
+
+
+def cuda_identity():
+    try:
+        libcudart = ctypes.CDLL("libcudart.so")
+        count = ctypes.c_int(0)
+
+        if libcudart.cudaGetDeviceCount(ctypes.byref(count)) != 0:
+            return {"driver": "loaded", "device_count": 0, "devices": []}
+
+        names = []
+
+        for index in range(count.value):
+            buffer = ctypes.create_string_buffer(256)
+            libcudart.cudaDeviceGetName(buffer, 256, index)
+            names.append(buffer.value.decode("utf-8", "replace"))
+
+        return {"driver": "loaded", "device_count": count.value, "devices": names}
+    except OSError as error:
+        return {"driver": f"unavailable ({error})", "device_count": 0, "devices": []}
+
+
+def session_providers(session):
+    try:
+        return list(session.get_providers())
+    except Exception:
+        return []
+
+
+def profile_node_providers(model_path, providers, label):
+    """Run one real inference under ONNX Runtime profiling and return the
+    provider that executed each node.
+
+    session.get_providers() only reports the providers a session was built
+    with. ORT silently falls back to CPU kernels for individual unsupported
+    nodes, which is exactly the failure this check is for.
+    """
+    options = ort.SessionOptions()
+    options.enable_profiling = True
+    options.profile_file_prefix = os.path.join(tempfile.gettempdir(), f"streamucamai-profile-{label}")
+
+    try:
+        session = ort.InferenceSession(model_path, sess_options=options, providers=providers)
+    except Exception as error:
+        raise GpuUnavailableError(f"Could not load {label} ({model_path}) with {providers}: {error}") from error
+
+    feed = {}
+
+    for item in session.get_inputs():
+        shape = [dimension if isinstance(dimension, int) and dimension > 0 else 1 for dimension in item.shape]
+        dtype = np.float16 if "float16" in item.type else np.float32
+        feed[item.name] = np.zeros(shape, dtype=dtype)
+
+    try:
+        session.run(None, feed)
+    except Exception as error:
+        session.end_profiling()
+        raise GpuUnavailableError(f"Could not run {label} ({model_path}) on the requested device: {error}") from error
+
+    profile_path = session.end_profiling()
+
+    try:
+        with open(profile_path, "r", encoding="utf-8") as handle:
+            entries = json.load(handle)
+    finally:
+        try:
+            os.remove(profile_path)
+        except OSError:
+            pass
+
+    providers_per_node = {}
+
+    for entry in entries:
+        if entry.get("cat") != "Node" or not str(entry.get("name", "")).endswith("_kernel_time"):
+            continue
+
+        provider = entry.get("args", {}).get("provider", "unknown")
+        providers_per_node[entry.get("name", "")] = provider
+
+    if not providers_per_node:
+        raise GpuUnavailableError(f"Profiling captured no node executions for {label}; cannot prove device usage")
+
+    return providers_per_node
+
+
+def verify_model_on_cuda(model_path, label):
+    if CUDA_PROVIDER not in ort.get_available_providers():
+        raise GpuUnavailableError(
+            f"ONNX Runtime {ort.__version__} was built without {CUDA_PROVIDER}; "
+            f"available providers: {ort.get_available_providers()}"
+        )
+
+    cuda = cuda_identity()
+
+    if not cuda["device_count"]:
+        raise GpuUnavailableError(f"CUDA driver or GPU unavailable: {cuda['driver']}")
+
+    nodes = profile_node_providers(model_path, [cuda_provider_config()], label)
+    offloaded = {node: provider for node, provider in nodes.items() if provider != CUDA_PROVIDER}
+
+    if offloaded:
+        raise GpuUnavailableError(
+            f"{label} did not execute entirely on CUDA; {len(offloaded)} of {len(nodes)} nodes ran elsewhere "
+            f"(e.g. {list(offloaded.items())[:5]})"
+        )
+
+    logger.info("%s: all %d nodes executed on %s", label, len(nodes), CUDA_PROVIDER)
+    return len(nodes)
+
 
 class FaceSwapPipeline:
-    def __init__(self, models_dir="./models"):
+    def __init__(self, models_dir="./models", device=None, verify=None, det_size=DEFAULT_DET_SIZE):
         self.models_dir = models_dir
+        self.device = device or requested_device()
+        self.verify = verification_enabled() if verify is None else bool(verify)
+        self.det_size = tuple(det_size)
         self.face_analyzer = None
         self.swapper = None
         self.source_face_embedding = None
         self.background_image = None
         self.initialized = False
+        self.execution_report = None
 
     def initialize(self):
-        self.face_analyzer = FaceAnalysis(
-            name="buffalo_l",
-            root=self.models_dir,
-            providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+        logger.info(
+            "Runtime: onnxruntime=%s available_providers=%s cuda=%s requested_device=%s det_size=%s",
+            ort.__version__, ort.get_available_providers(), cuda_identity(), self.device, self.det_size,
         )
-        self.face_analyzer.prepare(ctx_id=0, det_size=(640, 640))
 
-        swapper_path = f"{self.models_dir}/inswapper_128.onnx"
-        self.swapper = insightface.model_zoo.get_model(swapper_path)
+        if self.device == "cuda":
+            self._initialize_cuda()
+        else:
+            self._initialize_cpu()
+
+        self.execution_report = self._build_report()
         self.initialized = True
+        return self.execution_report
+
+    def _providers(self):
+        return [cuda_provider_config()] if self.device == "cuda" else [CPU_PROVIDER]
+
+    def _initialize_cuda(self):
+        providers = self._providers()
+
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                self.face_analyzer = FaceAnalysis(name="buffalo_l", root=self.models_dir, providers=providers)
+                self.face_analyzer.prepare(ctx_id=0, det_size=self.det_size)
+        except Exception as error:
+            self.face_analyzer = None
+            raise GpuUnavailableError(f"Face analysis could not be initialized on CUDA: {error}") from error
+
+        try:
+            swapper = insightface.model_zoo.get_model(self._swapper_model_path(), providers=providers)
+        except Exception as error:
+            raise GpuUnavailableError(f"Face swapper could not be initialized on CUDA: {error}") from error
+
+        if swapper is None:
+            raise GpuUnavailableError(f"Face swapper model at {self._swapper_model_path()} was not recognized")
+
+        self.swapper = swapper
+
+        if self.verify:
+            self._verify_every_model_on_cuda()
+
+    def _initialize_cpu(self):
+        logger.warning(
+            "Running on CPU because %s=cpu was requested; this is far slower than the GPU pipeline",
+            DEVICE_ENV,
+        )
+        self.face_analyzer = FaceAnalysis(name="buffalo_l", root=self.models_dir, providers=[CPU_PROVIDER])
+        self.face_analyzer.prepare(ctx_id=-1, det_size=self.det_size)
+
+        swapper = insightface.model_zoo.get_model(self._swapper_model_path(), providers=[CPU_PROVIDER])
+
+        if swapper is None:
+            raise RuntimeError(f"Face swapper model at {self._swapper_model_path()} was not recognized")
+
+        self.swapper = swapper
+
+    def _verify_every_model_on_cuda(self):
+        checked = 0
+
+        for taskname, model in sorted(self._analyzer_models().items()):
+            model_file = getattr(model, "model_file", None)
+
+            if not model_file:
+                raise GpuUnavailableError(f"Face analysis model {taskname} exposes no model file to verify")
+
+            checked += verify_model_on_cuda(model_file, f"face analysis '{taskname}'")
+
+        checked += verify_model_on_cuda(self._swapper_model_path(), "face swapper")
+        logger.info("Verified %d CUDA node executions across every model at startup", checked)
+
+    def _analyzer_models(self):
+        models = dict(self.face_analyzer.models)
+        detector = self.face_analyzer.det_model
+
+        if detector is not None:
+            models.setdefault("detection", detector)
+
+        return models
+
+    def _swapper_model_path(self):
+        return os.path.join(self.models_dir, "inswapper_128.onnx")
+
+    def _build_report(self):
+        expected = CUDA_PROVIDER if self.device == "cuda" else CPU_PROVIDER
+        analyzer = {}
+
+        for taskname, model in sorted(self._analyzer_models().items()):
+            analyzer[taskname] = {
+                "providers": session_providers(getattr(model, "session", None)),
+                "model_file": getattr(model, "model_file", None),
+            }
+
+        swapper = session_providers(getattr(self.swapper, "session", None))
+        wrong = {
+            name: info["providers"]
+            for name, info in analyzer.items()
+            if expected not in info["providers"]
+        }
+
+        if expected not in swapper:
+            wrong["swapper"] = swapper
+
+        report = {
+            "requested_device": self.device,
+            "onnxruntime": ort.__version__,
+            "available_providers": ort.get_available_providers(),
+            "cuda": cuda_identity(),
+            "det_size": list(self.det_size),
+            "verified_with_inference": bool(self.verify and self.device == "cuda"),
+            "analyzer": analyzer,
+            "swapper": swapper,
+        }
+
+        logger.info("Face analysis execution providers: %s", {name: info["providers"] for name, info in analyzer.items()})
+        logger.info("Face swapper execution providers: %s", swapper)
+
+        if wrong:
+            raise GpuUnavailableError(f"Models not executing on {expected}: {wrong}")
+
+        logger.info("All models confirmed on %s", expected)
+        return report
 
     def set_face(self, face_image_bytes):
         image_array = np.frombuffer(face_image_bytes, dtype=np.uint8)
@@ -85,6 +341,7 @@ class FaceSwapPipeline:
                 "swap_ms": 0.0,
                 "encode_ms": 0.0,
                 "total_ms": round((finished_at - started_at) * 1000, 1),
+                "faces": 0,
             }
 
         faces = self.face_analyzer.get(frame)
@@ -100,6 +357,7 @@ class FaceSwapPipeline:
                 "swap_ms": 0.0,
                 "encode_ms": round((finished_at - detected_at) * 1000, 1),
                 "total_ms": round((finished_at - started_at) * 1000, 1),
+                "faces": 0,
             }
 
         result = frame.copy()
@@ -121,6 +379,7 @@ class FaceSwapPipeline:
             "swap_ms": round((swapped_at - detected_at) * 1000, 1),
             "encode_ms": round((finished_at - swapped_at) * 1000, 1),
             "total_ms": round((finished_at - started_at) * 1000, 1),
+            "faces": len(faces),
         }
 
     def _composite_background(self, frame, faces):
@@ -149,4 +408,5 @@ class FaceSwapPipeline:
         self.swapper = None
         self.source_face_embedding = None
         self.background_image = None
+        self.execution_report = None
         self.initialized = False

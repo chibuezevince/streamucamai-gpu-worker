@@ -10,6 +10,40 @@ from face_swap import FaceSwapPipeline
 logger = logging.getLogger("stream-handler")
 
 FRAME_ID_BYTES = 4
+TIMING_LOG_FIRST_FRAMES = 30
+STATS_LOG_INTERVAL_S = 5.0
+
+
+def pack_timed_frame(frame_id, image, timings):
+    header = json.dumps(timings, separators=(",", ":")).encode("utf-8")
+
+    return pack_frame(frame_id, struct.pack(">I", len(header)) + header + image)
+
+
+class StageStats:
+    def __init__(self):
+        self.samples = []
+
+    def add(self, timings, queue_wait_ms):
+        self.samples.append((timings, queue_wait_ms))
+
+    def summary(self):
+        if not self.samples:
+            return {"frames": 0}
+
+        def stats(values):
+            ordered = sorted(values)
+            return {
+                "median_ms": round(ordered[len(ordered) // 2], 1),
+                "p95_ms": round(ordered[min(len(ordered) - 1, int(round(0.95 * (len(ordered) - 1))))], 1),
+            }
+
+        keys = ("decode_ms", "detect_ms", "swap_ms", "encode_ms", "total_ms")
+        report = {key: stats([sample[key] for sample, _ in self.samples]) for key in keys}
+        report["queue_ms"] = stats([queue for _, queue in self.samples])
+        report["frames"] = len(self.samples)
+        self.samples = []
+        return report
 
 
 def unpack_frame(data):
@@ -159,14 +193,33 @@ class StreamHandler:
             logger.info(f"Connection cleaned up. Active connections: {len(self.active_connections)}")
 
     async def _process_frames(self, websocket, mailbox):
+        processed = 0
+        stage_stats = StageStats()
+        stats_started_at = time.monotonic()
+
         while True:
             frame_id, payload, enqueued_at = await mailbox.get()
             queue_wait_ms = round((time.monotonic() - enqueued_at) * 1000)
 
             try:
                 image, timings = await asyncio.to_thread(self.pipeline.process_frame_timed, payload)
-                await websocket.send(pack_frame(frame_id, image))
-                logger.debug(f"frame={frame_id} queue={queue_wait_ms}ms {timings}")
+                await websocket.send(pack_timed_frame(frame_id, image, timings))
+                processed += 1
+                stage_stats.add(timings, queue_wait_ms)
+
+                if processed <= TIMING_LOG_FIRST_FRAMES or logger.isEnabledFor(logging.DEBUG):
+                    logger.info(
+                        "frame=%s queue=%sms decode=%sms detect=%sms swap=%sms encode=%sms total=%sms faces=%s",
+                        frame_id, queue_wait_ms, timings["decode_ms"], timings["detect_ms"],
+                        timings["swap_ms"], timings["encode_ms"], timings["total_ms"], timings.get("faces"),
+                    )
+
+                if time.monotonic() - stats_started_at >= STATS_LOG_INTERVAL_S:
+                    elapsed = time.monotonic() - stats_started_at
+                    summary = stage_stats.summary()
+                    summary["fps"] = round(summary["frames"] / elapsed, 1)
+                    logger.info("stream stats %s", json.dumps(summary))
+                    stats_started_at = time.monotonic()
             except Exception as e:
                 logger.error(f"Frame processing error: {e}")
 
